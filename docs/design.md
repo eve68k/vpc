@@ -58,7 +58,7 @@ agent は 1 ホスト 1 プロセスで、次の 4 層からなる。
 - interface は使う側のパッケージで定義する。Mapping Service は、制御プレーンが使うもの
   （NIC レコードの参照、位置の登録・解除、ホストのリース）とデータプレーンが使うもの（位置 Lookup）に分かれる。
 - `cmd/vpc-agent` はアダプタを生成して各層に注入するだけにする。
-- パイプラインの構成は #15 で扱う。
+- パイプラインの構成は下の「フレーム処理パイプライン」に書く（#15）。
 
 ### パッケージ構成
 
@@ -68,8 +68,8 @@ agent は 1 ホスト 1 プロセスで、次の 4 層からなる。
 | `internal/vpc` | ドメイン型 |
 | `internal/agent` | 制御プレーン（VNI ライフサイクル） |
 | `internal/api` | 制御プレーン（Northbound API） |
-| `internal/dataplane` | データプレーン（VNI テーブル、読み取り、Tunnel 受信、パイプラインの組み立て） |
-| `internal/dataplane/pipeline` | データプレーン（#15） |
+| `internal/dataplane` | データプレーン（VNI テーブル、読み取り、Tunnel 受信、パイプラインの型と組み立て） |
+| `internal/dataplane/pipelinetest` | データプレーン（ミドルウェアのテスト用ヘルパー） |
 | `internal/dataplane/dhcp` など | データプレーン（パイプラインのミドルウェア） |
 | `internal/tunnel` | データプレーン（カプセル化ヘッダ） |
 | `internal/frame` | データプレーン（フレームの解析・組み立て） |
@@ -78,6 +78,33 @@ agent は 1 ホスト 1 プロセスで、次の 4 層からなる。
 | `internal/port` | アダプタ（Port） |
 
 依存は外側から内側への一方向にする。アダプタは内側の interface を実装し、内側の層はアダプタを import しない。
+
+### フレーム処理パイプライン
+
+フレーム処理は `net/http` と同じ形のミドルウェアで組む（#15）。
+
+```go
+type Handler interface { HandleFrame(f *Frame) error }
+type Middleware func(next Handler) Handler
+
+egress := dataplane.Chain(terminal, dhcpServer.Middleware, acl.Middleware)
+```
+
+- パイプラインは agent 全体で方向ごとに 1 本（VM から出る egress と、他ホストから受ける ingress）。
+  送信元の VNI は `Frame.In` で渡すので、Port ごとには組まない。
+  conntrack など両方向にまたがるものは、1 つのインスタンスが方向ごとのミドルウェアを出す。
+- `Chain` は先に渡したミドルウェアほど外側にする。終端は必須で、egress では当面ログに出すだけ、将来はカプセル化して転送する。
+- `Frame` は `Data` と、VPC、受信した VNI（`In`）を持つ。解析済みヘッダはキャッシュしない
+  （NAT やデカプセル化で `Data` が書き換わるため）。後段に渡すメタデータは必要になったときにフィールドを足す。
+- 返信（DHCP、ARP 代理応答）は `f.In.Port` に直接書き込む。転送は終端が行う。
+- 戻り値の約束:
+  - `nil` は、転送または返信まで済んだことを表す。
+  - 破棄は `dataplane.Drop(reason)` を返す。`next` を呼ばずに `nil` を返す「黙った破棄」はしない。
+  - 外側のミドルウェアは `next` の戻り値で後段の結果を知る（conntrack は `nil` のときだけエントリを確定させる）。
+  - ミドルウェアはログを出さず、エラーを返すだけにする。記録は読み取りループで行い、`Drop` は DEBUG、それ以外は WARN にする。
+- `f.Data` は `HandleFrame` の間だけ有効で、保持したり非同期に渡したりする側がコピーする。
+- 上の約束は `pipelinetest.Run` で検査する。`next` の二重呼び出しと黙った破棄はテストを失敗させ、
+  戻った後にバッファを上書きして、保持していると壊れるようにする。
 
 ## 各コンポーネント
 

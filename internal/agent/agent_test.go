@@ -41,8 +41,8 @@ func newFixture(t *testing.T) *fixture {
 		failOpen: make(map[string]bool),
 	}
 	dp := dataplane.New(
-		dataplane.HandlerFunc(func(_ []byte, from dataplane.Attachment) error {
-			f.received <- from.VNI
+		dataplane.HandlerFunc(func(fr *dataplane.Frame) error {
+			f.received <- fr.In.VNI
 			return nil
 		}),
 		slog.New(slog.NewTextHandler(io.Discard, nil)),

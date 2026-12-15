@@ -69,7 +69,10 @@ func run(c config, log *slog.Logger) error {
 	}
 
 	dhcpServer := &dhcp.Server{ServerMAC: serverMAC, LeaseTime: uint32(c.dhcpLeaseTime)}
-	dp := dataplane.New(dhcpServer.Middleware(dataplane.LogFrames(log)), log)
+	egress := dataplane.Chain(dataplane.LogFrames(log),
+		dhcpServer.Middleware,
+	)
+	dp := dataplane.New(egress, log)
 	defer dp.Close()
 
 	a := &agent.Agent{

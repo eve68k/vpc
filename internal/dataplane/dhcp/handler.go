@@ -2,6 +2,7 @@ package dhcp
 
 import (
 	"bytes"
+	"fmt"
 	"net"
 
 	"github.com/eve68k/vpc/internal/dataplane"
@@ -20,38 +21,38 @@ type Server struct {
 }
 
 func (s *Server) Middleware(next dataplane.Handler) dataplane.Handler {
-	return dataplane.HandlerFunc(func(b []byte, from dataplane.Attachment) error {
-		eth, _, udp, ok := identifyRequest(b)
+	return dataplane.HandlerFunc(func(f *dataplane.Frame) error {
+		eth, _, udp, ok := identifyRequest(f.Data)
 		if !ok {
-			return next.HandleFrame(b, from)
+			return next.HandleFrame(f)
 		}
 
 		msg, err := Parse(udp.Payload)
 		if err != nil {
+			return dataplane.Drop("dhcp: malformed message: " + err.Error())
+		}
+		reply, err := s.reply(msg, f.In.VNI)
+		if err != nil {
 			return err
 		}
-		reply := s.reply(msg, from.VNI)
-		if reply == nil {
-			return nil
-		}
-		return from.Port.WriteFrame(s.buildReplyFrame(eth.Src, from.VNI.Subnet.Gateway(), reply))
+		return f.In.Port.WriteFrame(s.buildReplyFrame(eth.Src, f.In.VNI.Subnet.Gateway(), reply))
 	})
 }
 
-func (s *Server) reply(req *Message, vni vpc.VNI) *Message {
+func (s *Server) reply(req *Message, vni vpc.VNI) (*Message, error) {
 	if !bytes.Equal(req.CHAddr, vni.MAC) {
-		return nil
+		return nil, dataplane.Drop("dhcp: chaddr does not match the vni")
 	}
 	switch req.Type {
 	case MessageTypeDiscover:
-		return s.replyWith(req, MessageTypeOffer, vni)
+		return s.replyWith(req, MessageTypeOffer, vni), nil
 	case MessageTypeRequest:
 		if req.RequestedIP == nil || !vni.IP.Equal(req.RequestedIP) {
-			return nil
+			return nil, dataplane.Drop("dhcp: requested ip does not match the vni")
 		}
-		return s.replyWith(req, MessageTypeACK, vni)
+		return s.replyWith(req, MessageTypeACK, vni), nil
 	default:
-		return nil
+		return nil, dataplane.Drop(fmt.Sprintf("dhcp: unsupported message type %d", req.Type))
 	}
 }
 

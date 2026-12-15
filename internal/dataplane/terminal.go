@@ -8,14 +8,15 @@ import (
 )
 
 func LogFrames(log *slog.Logger) Handler {
-	return HandlerFunc(func(b []byte, from Attachment) error {
-		eth, ok := frame.ParseEthernet(b)
+	return HandlerFunc(func(f *Frame) error {
+		eth, ok := frame.ParseEthernet(f.Data)
 		if !ok {
-			return nil
+			return Drop("not an ethernet frame")
 		}
 		log.Info("frame",
-			"vni", from.VNI.MAC.String(),
-			"len", len(b),
+			"vni", f.In.VNI.MAC.String(),
+			"vpc", f.VPC,
+			"len", len(f.Data),
 			"dst", eth.Dst.String(),
 			"src", eth.Src.String(),
 			"ethertype", fmt.Sprintf("0x%04x", uint16(eth.EtherType)),

@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/eve68k/vpc/internal/dataplane"
+	"github.com/eve68k/vpc/internal/dataplane/pipelinetest"
 	"github.com/eve68k/vpc/internal/frame"
 	"github.com/eve68k/vpc/internal/vpc"
 )
@@ -16,17 +17,6 @@ var (
 	testClientIP  = net.IPv4(10, 10, 0, 2)
 )
 
-type capturePort struct {
-	written [][]byte
-}
-
-func (p *capturePort) ReadFrame([]byte) (int, error) { select {} }
-func (p *capturePort) Close() error                  { return nil }
-func (p *capturePort) WriteFrame(b []byte) error {
-	p.written = append(p.written, append([]byte(nil), b...))
-	return nil
-}
-
 func testVNI() vpc.VNI {
 	_, subnet, _ := net.ParseCIDR("10.10.0.0/24")
 	return vpc.VNI{
@@ -37,35 +27,21 @@ func testVNI() vpc.VNI {
 	}
 }
 
-type harness struct {
-	handler dataplane.Handler
-	port    *capturePort
-	passed  [][]byte
-}
-
-func newHarness() *harness {
-	h := &harness{port: &capturePort{}}
+func run(t *testing.T, f []byte) pipelinetest.Result {
+	t.Helper()
 	s := &Server{ServerMAC: testServerMAC, LeaseTime: 3600}
-	h.handler = s.Middleware(dataplane.HandlerFunc(func(b []byte, _ dataplane.Attachment) error {
-		h.passed = append(h.passed, b)
-		return nil
-	}))
-	return h
+	return pipelinetest.Run(t, s.Middleware, dataplane.Frame{Data: f, VPC: 1, In: dataplane.Attachment{VNI: testVNI()}})
 }
 
-func (h *harness) send(t *testing.T, f []byte) {
+func onlyReply(t *testing.T, r pipelinetest.Result) (frame.Ethernet, frame.IPv4, frame.UDP, *Message) {
 	t.Helper()
-	if err := h.handler.HandleFrame(f, dataplane.Attachment{VNI: testVNI(), Port: h.port}); err != nil {
-		t.Fatalf("HandleFrame: %v", err)
+	if r.Err != nil {
+		t.Fatalf("HandleFrame: %v", r.Err)
 	}
-}
-
-func (h *harness) onlyReply(t *testing.T) (frame.Ethernet, frame.IPv4, frame.UDP, *Message) {
-	t.Helper()
-	if len(h.port.written) != 1 {
-		t.Fatalf("got %d reply frames, want 1", len(h.port.written))
+	if len(r.Written) != 1 {
+		t.Fatalf("got %d reply frames, want 1", len(r.Written))
 	}
-	eth, ip, udp, ok := identifyReply(h.port.written[0])
+	eth, ip, udp, ok := identifyReply(r.Written[0])
 	if !ok {
 		t.Fatalf("reply frame did not parse as Ethernet/IPv4/UDP")
 	}
@@ -148,11 +124,9 @@ func TestIdentifyRequest_正しいDHCPフレームは判定される(t *testing.
 }
 
 func TestServer_DiscoverにはVNIレコードのIPとサブネットでOfferを返す(t *testing.T) {
-	h := newHarness()
+	r := run(t, buildClientFrame(t, &Message{Op: OpBootRequest, CHAddr: testClientMAC, Type: MessageTypeDiscover}))
 
-	h.send(t, buildClientFrame(t, &Message{Op: OpBootRequest, CHAddr: testClientMAC, Type: MessageTypeDiscover}))
-
-	eth, ip, udp, msg := h.onlyReply(t)
+	eth, ip, udp, msg := onlyReply(t, r)
 	if eth.Src.String() != testServerMAC.String() || eth.Dst.String() != testClientMAC.String() {
 		t.Errorf("MAC: got %v->%v, want %v->%v", eth.Src, eth.Dst, testServerMAC, testClientMAC)
 	}
@@ -183,16 +157,14 @@ func TestServer_DiscoverにはVNIレコードのIPとサブネットでOfferを�
 }
 
 func TestServer_RequestしたIPがVNIレコードと一致すればAckを返す(t *testing.T) {
-	h := newHarness()
-
-	h.send(t, buildClientFrame(t, &Message{
+	r := run(t, buildClientFrame(t, &Message{
 		Op:          OpBootRequest,
 		CHAddr:      testClientMAC,
 		Type:        MessageTypeRequest,
 		RequestedIP: testClientIP,
 	}))
 
-	_, _, _, msg := h.onlyReply(t)
+	_, _, _, msg := onlyReply(t, r)
 	if msg.Type != MessageTypeACK {
 		t.Errorf("Type: got %v, want Ack", msg.Type)
 	}
@@ -201,7 +173,7 @@ func TestServer_RequestしたIPがVNIレコードと一致すればAckを返す(
 	}
 }
 
-func TestServer_応答せずに捨てるDHCPメッセージ(t *testing.T) {
+func TestServer_応答せずにDropするDHCPメッセージ(t *testing.T) {
 	cases := []struct {
 		name string
 		msg  Message
@@ -225,32 +197,32 @@ func TestServer_応答せずに捨てるDHCPメッセージ(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			h := newHarness()
+			r := run(t, buildClientFrame(t, &c.msg))
 
-			h.send(t, buildClientFrame(t, &c.msg))
-
-			if len(h.port.written) != 0 {
-				t.Errorf("got %d reply frames, want none", len(h.port.written))
+			if _, ok := r.Dropped(); !ok {
+				t.Errorf("got err %v, want a drop", r.Err)
 			}
-			if len(h.passed) != 0 {
-				t.Errorf("got %d frames passed to next, want none", len(h.passed))
+			if len(r.Written) != 0 {
+				t.Errorf("got %d reply frames, want none", len(r.Written))
+			}
+			if len(r.Passed) != 0 {
+				t.Errorf("got %d frames passed to next, want none", len(r.Passed))
 			}
 		})
 	}
 }
 
 func TestServer_DHCP以外のフレームは次のハンドラーに渡す(t *testing.T) {
-	h := newHarness()
 	arp := make([]byte, frame.EtherHeaderLen+28)
 	frame.BuildEthernet(arp, testClientMAC, net.HardwareAddr{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, frame.EtherTypeARP)
 
-	h.send(t, arp)
+	r := run(t, arp)
 
-	if len(h.passed) != 1 {
-		t.Fatalf("got %d frames passed to next, want 1", len(h.passed))
+	if len(r.Passed) != 1 {
+		t.Fatalf("got %d frames passed to next, want 1", len(r.Passed))
 	}
-	if len(h.port.written) != 0 {
-		t.Errorf("got %d reply frames, want none", len(h.port.written))
+	if len(r.Written) != 0 {
+		t.Errorf("got %d reply frames, want none", len(r.Written))
 	}
 }
 

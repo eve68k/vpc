@@ -29,18 +29,6 @@ type Attachment struct {
 	Port Port
 }
 
-type Handler interface {
-	HandleFrame(frame []byte, from Attachment) error
-}
-
-type HandlerFunc func(frame []byte, from Attachment) error
-
-func (f HandlerFunc) HandleFrame(frame []byte, from Attachment) error {
-	return f(frame, from)
-}
-
-type Middleware func(next Handler) Handler
-
 type Dataplane struct {
 	handler Handler
 	log     *slog.Logger
@@ -116,8 +104,18 @@ func (d *Dataplane) serve(a *attached) {
 			}
 			return
 		}
-		if err := d.handler.HandleFrame(buf[:n], a.Attachment); err != nil {
-			d.log.Warn("handle frame", "mac", a.VNI.MAC.String(), "err", err)
-		}
+		d.logResult(a, d.handler.HandleFrame(&Frame{Data: buf[:n], VPC: a.VNI.VPC, In: a.Attachment}))
 	}
+}
+
+func (d *Dataplane) logResult(a *attached, err error) {
+	if err == nil {
+		return
+	}
+	var drop *DropError
+	if errors.As(err, &drop) {
+		d.log.Debug("drop frame", "mac", a.VNI.MAC.String(), "reason", drop.Reason)
+		return
+	}
+	d.log.Warn("handle frame", "mac", a.VNI.MAC.String(), "err", err)
 }
