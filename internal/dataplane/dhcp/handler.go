@@ -1,11 +1,11 @@
 package dhcp
 
 import (
+	"bytes"
 	"net"
 
+	"github.com/eve68k/vpc/internal/dataplane"
 	"github.com/eve68k/vpc/internal/frame"
-	"github.com/eve68k/vpc/internal/mapping"
-	"github.com/eve68k/vpc/internal/port"
 	"github.com/eve68k/vpc/internal/vpc"
 )
 
@@ -14,94 +14,62 @@ const (
 	ServerPort = 67
 )
 
-// Handler は Discover/Offer, Request/Ack を処理する。
-// フロー全体の状態は追わず（Discoverを覚えていなくてもRequestだけ単独で処理できる）、
-// MAC↔IPの対応という「状態」はMappingServiceを正本として都度問い合わせる。
-type Handler struct {
-	Mapping   mapping.Service
-	ServerMAC net.HardwareAddr // VPC共通の固定MAC
+type Server struct {
+	ServerMAC net.HardwareAddr
+	LeaseTime uint32
 }
 
-// HandleFrame はフレームを受け取り、クライアント→サーバ方向のDHCPメッセージであれば
-// 処理して p に応答を書き込む。DHCP以外のフレームは何もせず handled=false を返す。
-func (h *Handler) HandleFrame(b []byte, p port.Port) (handled bool, err error) {
-	eth, _, udp, ok := identifyRequest(b)
-	if !ok {
-		return false, nil
-	}
+func (s *Server) Middleware(next dataplane.Handler) dataplane.Handler {
+	return dataplane.HandlerFunc(func(b []byte, from dataplane.Attachment) error {
+		eth, _, udp, ok := identifyRequest(b)
+		if !ok {
+			return next.HandleFrame(b, from)
+		}
 
-	msg, err := Parse(udp.Payload)
-	if err != nil {
-		return true, err
-	}
+		msg, err := Parse(udp.Payload)
+		if err != nil {
+			return err
+		}
+		reply := s.reply(msg, from.VNI)
+		if reply == nil {
+			return nil
+		}
+		return from.Port.WriteFrame(s.buildReplyFrame(eth.Src, from.VNI.Subnet.Gateway(), reply))
+	})
+}
 
-	vpcID, ok := h.Mapping.VPCForPort(p.Name())
-	if !ok {
-		return true, nil
+func (s *Server) reply(req *Message, vni vpc.VNI) *Message {
+	if !bytes.Equal(req.CHAddr, vni.MAC) {
+		return nil
 	}
-
-	var reply *Message
-	var serverIP net.IP
-	switch msg.Type {
+	switch req.Type {
 	case MessageTypeDiscover:
-		reply, serverIP = h.handleDiscover(vpcID, msg)
+		return s.replyWith(req, MessageTypeOffer, vni)
 	case MessageTypeRequest:
-		reply, serverIP = h.handleRequest(vpcID, msg)
+		if req.RequestedIP == nil || !vni.IP.Equal(req.RequestedIP) {
+			return nil
+		}
+		return s.replyWith(req, MessageTypeACK, vni)
 	default:
-		return true, nil
+		return nil
 	}
-	if reply == nil {
-		return true, nil
-	}
-
-	return true, p.WriteFrame(h.buildReplyFrame(eth.Src, serverIP, reply))
 }
 
-func (h *Handler) handleDiscover(vpcID vpc.VPCID, req *Message) (*Message, net.IP) {
-	lease, ok := h.Mapping.Lookup(vpcID, req.CHAddr)
-	if !ok {
-		return nil, nil
-	}
-	return h.reply(req, MessageTypeOffer, lease)
-}
-
-func (h *Handler) handleRequest(vpcID vpc.VPCID, req *Message) (*Message, net.IP) {
-	lease, ok := h.Mapping.Lookup(vpcID, req.CHAddr)
-	if !ok || req.RequestedIP == nil || !lease.IP.Equal(req.RequestedIP) {
-		return nil, nil // 対応が存在しなければ無視（NAKは今後）
-	}
-	return h.reply(req, MessageTypeACK, lease)
-}
-
-// reply は応答メッセージと、応答の送信元に使うサーバIP（ゲートウェイ）を返す。
-func (h *Handler) reply(req *Message, t MessageType, lease mapping.Lease) (*Message, net.IP) {
-	serverIP := gatewayOf(lease.Subnet)
+func (s *Server) replyWith(req *Message, t MessageType, vni vpc.VNI) *Message {
+	gateway := vni.Subnet.Gateway()
 	return &Message{
 		Op:         OpBootReply,
 		Xid:        req.Xid,
-		YIAddr:     lease.IP,
+		YIAddr:     vni.IP,
 		CHAddr:     req.CHAddr,
 		Type:       t,
-		ServerID:   serverIP,
-		LeaseTime:  lease.LeaseTime,
-		SubnetMask: net.IP(lease.Subnet.Mask),
-		Router:     serverIP,
-	}, serverIP
+		ServerID:   gateway,
+		LeaseTime:  s.LeaseTime,
+		SubnetMask: net.IP(vni.Subnet.Mask),
+		Router:     gateway,
+	}
 }
 
-// gatewayOf は subnet のネットワークアドレス+1 を返す。
-// MappingServiceにゲートウェイIPを返させず、サブネットから導出する。
-func gatewayOf(subnet *net.IPNet) net.IP {
-	base := subnet.IP.To4()
-	ip := make(net.IP, net.IPv4len)
-	copy(ip, base)
-	ip[3]++
-	return ip
-}
-
-// identifyRequest はフレームが「クライアント→サーバ方向のDHCPメッセージ」かどうかを
-// 段階的な浅い判定（EtherType → IPのProtocol → UDPポート）で確認する。
-// 無関係なフレームをフルパース前に安価に弾くのが目的。
 func identifyRequest(b []byte) (eth frame.Ethernet, ip frame.IPv4, udp frame.UDP, ok bool) {
 	eth, ok = frame.ParseEthernet(b)
 	if !ok || eth.EtherType != frame.EtherTypeIPv4 {
@@ -121,13 +89,13 @@ func identifyRequest(b []byte) (eth frame.Ethernet, ip frame.IPv4, udp frame.UDP
 	return eth, ip, udp, true
 }
 
-func (h *Handler) buildReplyFrame(clientMAC net.HardwareAddr, serverIP net.IP, reply *Message) []byte {
+func (s *Server) buildReplyFrame(clientMAC net.HardwareAddr, serverIP net.IP, reply *Message) []byte {
 	payload := reply.Build()
 	udpLen := frame.UDPHeaderLen + len(payload)
 	out := make([]byte, frame.EtherHeaderLen+frame.IPv4HeaderLen+udpLen)
 
 	dstIP := net.IPv4bcast
-	ipPayload := frame.BuildEthernet(out, h.ServerMAC, clientMAC, frame.EtherTypeIPv4)
+	ipPayload := frame.BuildEthernet(out, s.ServerMAC, clientMAC, frame.EtherTypeIPv4)
 	udpSegment := frame.BuildIPv4(ipPayload, frame.IPProtocolUDP, serverIP, dstIP, udpLen)
 	dhcpPayload := frame.BuildUDP(udpSegment, ServerPort, ClientPort, len(payload))
 	copy(dhcpPayload, payload)
