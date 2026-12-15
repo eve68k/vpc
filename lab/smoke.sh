@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# vpc-agent が VM のフレームを読めることの確認（pve1 上で agent を起動し vm1 から ARP/ICMP を出す）
+# vpc-agent が VM のフレームを読めることの確認（pve1 上の agent に vm1 を起動させ、vm1 から ARP/ICMP を出す）
 set -euo pipefail
 cd "$(dirname "$0")/.."
 make build >/dev/null
 
 out=$(mktemp)
-ip netns exec pve1 ./bin/vpc-agent -port-if tap-vm1 >"$out" 2>&1 &
+./lab/agent.sh 1 >"$out" 2>&1 &
 pid=$!
 trap 'kill $pid 2>/dev/null || true' EXIT
-sleep 1
+./lab/vm.sh 1 start
 
 # DHCP 未使用のため vm1 に一時的にIPを振る。ゲートウェイは未実装のため ping 自体は失敗する。ARP request が agent に届けば OK。
 ip -n vm1 addr add 10.10.0.1/24 dev eth0

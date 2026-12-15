@@ -1,98 +1,99 @@
-// vpc-agent は VM の L2 出口を掴み、フレームを読み取る最小のエージェント。
-// DHCP以外のフレームは Ethernet ヘッダをログ出力するだけ。カプセル化は今後追加する。
 package main
 
 import (
-	"encoding/binary"
+	"context"
 	"errors"
 	"flag"
-	"log"
+	"fmt"
+	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
 
-	"github.com/eve68k/vpc/internal/dhcp"
+	"github.com/eve68k/vpc/internal/agent"
+	"github.com/eve68k/vpc/internal/api"
+	"github.com/eve68k/vpc/internal/dataplane"
+	"github.com/eve68k/vpc/internal/dataplane/dhcp"
 	"github.com/eve68k/vpc/internal/mapping"
-	"github.com/eve68k/vpc/port"
+	"github.com/eve68k/vpc/internal/port"
+	"github.com/eve68k/vpc/internal/pve"
+	"github.com/eve68k/vpc/internal/vpc"
 )
 
+type config struct {
+	host          string
+	apiAddr       string
+	portKind      string
+	mappingFile   string
+	pveFakeFile   string
+	dhcpServerMAC string
+	dhcpLeaseTime uint
+}
+
 func main() {
-	kind := flag.String("port-kind", "afpacket", "Port 実装 (afpacket)")
-	ifname := flag.String("port-if", "", "VM 側に向くインターフェース名 (tap / veth)")
-	dhcpServerMAC := flag.String("dhcp-server-mac", "02:00:00:00:00:fe", "DHCPサーバとして名乗るMACアドレス")
-	dhcpVPCID := flag.Uint("dhcp-vpc-id", 1, "このPortが所属するVPCのID（モックMappingService用）")
+	hostname, _ := os.Hostname()
+	var c config
+	flag.StringVar(&c.host, "host", hostname, "このホストの名前。VNI レコードの placement と照合する")
+	flag.StringVar(&c.apiAddr, "api-addr", "127.0.0.1:7070", "Northbound API の待ち受けアドレス")
+	flag.StringVar(&c.portKind, "port-kind", "afpacket", "Port 実装 (afpacket)")
+	flag.StringVar(&c.mappingFile, "mapping-file", "", "Mapping Service の代わりに読み込む VNI レコードの JSON")
+	flag.StringVar(&c.pveFakeFile, "pve-fake-file", "", "VMController のフェイクに読み込む VM ID → PVE vmid の JSON")
+	flag.StringVar(&c.dhcpServerMAC, "dhcp-server-mac", "02:00:00:00:00:fe", "DHCP サーバーとして名乗る MAC アドレス")
+	flag.UintVar(&c.dhcpLeaseTime, "dhcp-lease-time", 3600, "DHCP のリース時間 (秒)")
 	flag.Parse()
-	if *ifname == "" {
-		log.Fatal("-port-if is required")
-	}
 
-	p, err := port.Open(*kind, *ifname)
-	if err != nil {
-		log.Fatalf("open port: %v", err)
-	}
-	defer p.Close()
-
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
-	go func() { <-sig; p.Close() }()
-
-	h, err := newDHCPHandler(*dhcpServerMAC, p.Name(), mapping.VPCID(*dhcpVPCID))
-	if err != nil {
-		log.Fatalf("dhcp setup: %v", err)
-	}
-
-	log.Printf("capturing on %s (%s)", p.Name(), *kind)
-	buf := make([]byte, 65536)
-	for {
-		n, err := p.ReadFrame(buf)
-		if err != nil {
-			if errors.Is(err, port.ErrClosed) {
-				return
-			}
-			log.Fatalf("read: %v", err)
-		}
-
-		handled, err := h.HandleFrame(buf[:n], p)
-		if err != nil {
-			log.Printf("dhcp: %v", err)
-			continue
-		}
-		if handled {
-			continue
-		}
-
-		if n < 14 {
-			continue
-		}
-		dst := net.HardwareAddr(buf[0:6])
-		src := net.HardwareAddr(buf[6:12])
-		et := binary.BigEndian.Uint16(buf[12:14])
-		log.Printf("frame len=%d dst=%s src=%s ethertype=0x%04x", n, dst, src, et)
+	log := slog.Default()
+	if err := run(c, log); err != nil {
+		log.Error("vpc-agent", "err", err)
+		os.Exit(1)
 	}
 }
 
-func newDHCPHandler(serverMAC, portName string, vpcID mapping.VPCID) (*dhcp.Handler, error) {
-	mac, err := net.ParseMAC(serverMAC)
+func run(c config, log *slog.Logger) error {
+	if c.mappingFile == "" || c.pveFakeFile == "" {
+		return errors.New("-mapping-file and -pve-fake-file are required")
+	}
+	mappingService, err := mapping.LoadStatic(c.mappingFile)
 	if err != nil {
-		return nil, err
+		return err
+	}
+	vms, err := pve.LoadFake(c.pveFakeFile)
+	if err != nil {
+		return err
+	}
+	serverMAC, err := net.ParseMAC(c.dhcpServerMAC)
+	if err != nil {
+		return fmt.Errorf("-dhcp-server-mac: %w", err)
 	}
 
-	// 本物のMappingServiceクライアントに差し替えるまでの暫定値。
-	_, subnet, err := net.ParseCIDR("10.10.0.0/24")
-	if err != nil {
-		return nil, err
-	}
-	var pool []net.IP
-	for i := 2; i < 254; i++ { // .1 はゲートウェイ
-		pool = append(pool, net.IPv4(10, 10, 0, byte(i)))
+	dhcpServer := &dhcp.Server{ServerMAC: serverMAC, LeaseTime: uint32(c.dhcpLeaseTime)}
+	dp := dataplane.New(dhcpServer.Middleware(dataplane.LogFrames(log)), log)
+	defer dp.Close()
+
+	a := &agent.Agent{
+		Host:      vpc.Host(c.host),
+		VMs:       vms,
+		Mapping:   mappingService,
+		Dataplane: dp,
+		OpenPort: func(ifname string) (dataplane.Port, error) {
+			return port.Open(c.portKind, ifname)
+		},
 	}
 
-	return &dhcp.Handler{
-		Mapping: mapping.NewMock(
-			map[string]mapping.VPCID{portName: vpcID},
-			map[mapping.VPCID]mapping.VPCConfig{vpcID: {Subnet: subnet, Pool: pool, LeaseTime: 3600}},
-		),
-		ServerMAC: mac,
-	}, nil
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	srv := &http.Server{Addr: c.apiAddr, Handler: api.NewHandler(a)}
+	go func() {
+		<-ctx.Done()
+		srv.Shutdown(context.Background())
+	}()
+
+	log.Info("vpc-agent started", "host", c.host, "api", c.apiAddr)
+	if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
 }
