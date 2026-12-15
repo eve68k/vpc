@@ -1,4 +1,4 @@
-.PHONY: build test vet lab-image lab-shell netns-up netns-down smoke dhcp-smoke dhcp-smoke
+.PHONY: build test vet lab-image lab-shell netns-up netns-down smoke dhcp-smoke
 
 IMAGE ?= vpc-lab
 
