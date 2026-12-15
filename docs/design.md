@@ -25,6 +25,60 @@ Proxmox VE 上で、分散 NAT / 分散 FW / 分散ルーターを実現する�
 | ⑥ | マッピングサービス → 宛先 Go アプリ | ⑤ の検証結果を返す |
 | ⑦ | Go アプリ → VM | デカプセル化して宛先 VM の tap へ書き込む |
 
+## agent のアーキテクチャ
+
+agent は 1 ホスト 1 プロセスで、次の 4 層からなる。
+
+```
+            ┌───────────── 制御プレーン ─────────────┐
+ API サーバー → Northbound API → VNI ライフサイクル
+            └──────┬───────────────────┬──────────┘
+                   │ Attach / Detach    │ interface 経由で使う
+            ┌──────▼──────────┐   ┌────▼────────────────────┐
+            │ データプレーン   │   │ アダプタ                 │
+            │ VNI テーブル     │   │ VMController ← PVE       │
+            │ VNI ごとの読取り │   │ Mapping Service client   │
+            │ Tunnel 受信      │   │ Port ← AF_PACKET / mem   │
+            │ パイプライン     │   └──────────────────────────┘
+            └─────────────────┘
+                   ▲ すべての層が参照する
+            ドメイン型: VPCID, VNI, VMID, Subnet
+```
+
+| 層 | 責務 |
+|----|------|
+| 制御プレーン | API サーバーの要求を受け、VMController で VM を起動・停止し、その結果に応じて VNI を Attach / Detach する。フレームには触れない |
+| データプレーン | Attach された VNI を VNI テーブルに持ち、VNI ごとの読み取りと Tunnel の受信をパイプラインに流す。PVE や API サーバーを知らない |
+| アダプタ | PVE、Mapping Service、AF_PACKET など外部との境界。内側の層が定義した interface を実装する |
+| ドメイン型 | VPCID などの識別子と値。どの層にも依存しない |
+
+- 制御プレーンとデータプレーンの接点は Attach / Detach だけにする。
+- データプレーンが外部に問い合わせるのは他ホスト宛ての位置 Lookup だけで、結果はキャッシュする。
+  DHCP や ARP 代理応答は、Attach 時に受け取った NIC レコードだけで応答する。
+- interface は使う側のパッケージで定義する。Mapping Service は、制御プレーンが使うもの
+  （NIC レコードの参照、位置の登録・解除、ホストのリース）とデータプレーンが使うもの（位置 Lookup）に分かれる。
+- `cmd/vpc-agent` はアダプタを生成して各層に注入するだけにする。
+- パイプラインの構成は #15 で扱う。
+
+### パッケージ構成
+
+| パッケージ | 層 |
+|------------|----|
+| `cmd/vpc-agent` | 組み立て |
+| `internal/vpc` | ドメイン型 |
+| `internal/agent` | 制御プレーン（VNI ライフサイクル） |
+| `internal/api` | 制御プレーン（Northbound API） |
+| `internal/dataplane` | データプレーン（VNI テーブル、読み取り、Tunnel 受信、パイプラインの組み立て） |
+| `internal/dataplane/pipeline` | データプレーン（#15） |
+| `internal/dataplane/dhcp` など | データプレーン（パイプラインのミドルウェア） |
+| `internal/tunnel` | データプレーン（カプセル化ヘッダ） |
+| `internal/frame` | データプレーン（フレームの解析・組み立て） |
+| `internal/pve` | アダプタ（VMController） |
+| `internal/mapping` | アダプタ（Mapping Service client） |
+| `internal/port` | アダプタ（Port） |
+
+依存は外側から内側への一方向にする。アダプタは内側の interface を実装し、内側の層はアダプタを import しない。
+
 ## 各コンポーネント
 
 ### Port（VM の L2 出口）
@@ -32,7 +86,7 @@ Proxmox VE 上で、分散 NAT / 分散 FW / 分散ルーターを実現する�
 `port.Port` インターフェースで抽象化する。
 
 - 本番: PVE の tap を `vmbr` から切り離し (`ip link set tapXXXi0 nomaster`)、agent が直接読み書きする。
-  切り離しは Proxmox の hookscript (post-start) で自動化する。VM の NIC は `firewall=0` にする。
+  切り離しは agent が VM を起動した結果として行う（#11）。VM の NIC は `firewall=0` にする。
 - 開発: veth（[dev-environment.md](dev-environment.md)）。
 - テスト: メモリ実装 (`port.NewMemPair`)。
 - 実装は AF_PACKET を基本とする。XDP / AF_XDP は README の通り現時点では対象外で、
@@ -40,12 +94,13 @@ Proxmox VE 上で、分散 NAT / 分散 FW / 分散ルーターを実現する�
 
 ### マッピングサービス
 
-`宛先 IP (+ テナント) → 宛先 PVE ホスト IP + 宛先 MAC` を返す。
+SSoT。NIC レコード `MAC → {サブネット, vmid, placement, IP}` と、位置 `MAC → (host, tap)` を持つ（#11）。
+`宛先 IP (+ VPC) → 宛先 PVE ホスト IP + 宛先 MAC` を返す。
 agent は結果をキャッシュし、変更は Watch / Push で反映する。
 
 ### カプセル化
 
-VXLAN / Geneve、または独自ヘッダを UDP に載せる。テナント識別のため VNI 相当を付ける。
+独自ヘッダを UDP に載せる。先頭に 8bit の Version を置き、VPC 識別のため VPC ID (`uint32`) を付ける（#2）。
 
 ## 機能
 
@@ -59,12 +114,12 @@ VXLAN / Geneve、または独自ヘッダを UDP に載せる。テナント識�
 1. **オフロード**: virtio は checksum / TSO / GSO を省略したフレームを出す。
    tap で `ethtool -K <if> tx off tso off gso off` を設定するか、部分チェックサムを自前で処理する。
 2. **MTU**: カプセル化で約 50 バイト増える。物理側 (AT-x510) をジャンボフレーム化するか、VM 側 MTU を下げる。
-3. **VM マイグレーション**: tap の付け替えとマッピングの更新が必要。
+3. **VM マイグレーション**: ライブマイグレーションはしない。復旧は別ホストでの新規起動として扱う（#10, #11）。
 4. **性能**: AF_PACKET は数 Gbps 付近が限界になりやすい。マルチキュー、CPU 固定などで対処する。
 
 ## 実装ステップ
 
-1. hookscript で tap を切り離す。
+1. agent が VM の起動後に tap を切り離す。
 2. tap の読み書きループと ARP 代理応答を作る。
 3. マッピングサービスをモックし、UDP カプセル化で VM 間通信を通す。
 4. conntrack、FW、NAT を順に足す。
