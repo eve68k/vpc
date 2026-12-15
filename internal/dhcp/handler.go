@@ -5,6 +5,7 @@ import (
 
 	"github.com/eve68k/vpc/internal/frame"
 	"github.com/eve68k/vpc/internal/mapping"
+	"github.com/eve68k/vpc/internal/vpc"
 	"github.com/eve68k/vpc/port"
 )
 
@@ -56,7 +57,7 @@ func (h *Handler) HandleFrame(b []byte, p port.Port) (handled bool, err error) {
 	return true, p.WriteFrame(h.buildReplyFrame(eth.Src, serverIP, reply))
 }
 
-func (h *Handler) handleDiscover(vpcID mapping.VPCID, req *Message) (*Message, net.IP) {
+func (h *Handler) handleDiscover(vpcID vpc.VPCID, req *Message) (*Message, net.IP) {
 	lease, ok := h.Mapping.Lookup(vpcID, req.CHAddr)
 	if !ok {
 		return nil, nil
@@ -64,7 +65,7 @@ func (h *Handler) handleDiscover(vpcID mapping.VPCID, req *Message) (*Message, n
 	return h.reply(req, MessageTypeOffer, lease)
 }
 
-func (h *Handler) handleRequest(vpcID mapping.VPCID, req *Message) (*Message, net.IP) {
+func (h *Handler) handleRequest(vpcID vpc.VPCID, req *Message) (*Message, net.IP) {
 	lease, ok := h.Mapping.Lookup(vpcID, req.CHAddr)
 	if !ok || req.RequestedIP == nil || !lease.IP.Equal(req.RequestedIP) {
 		return nil, nil // 対応が存在しなければ無視（NAKは今後）

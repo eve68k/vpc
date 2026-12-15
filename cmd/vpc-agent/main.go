@@ -14,6 +14,7 @@ import (
 
 	"github.com/eve68k/vpc/internal/dhcp"
 	"github.com/eve68k/vpc/internal/mapping"
+	"github.com/eve68k/vpc/internal/vpc"
 	"github.com/eve68k/vpc/port"
 )
 
@@ -37,7 +38,7 @@ func main() {
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
 	go func() { <-sig; p.Close() }()
 
-	h, err := newDHCPHandler(*dhcpServerMAC, p.Name(), mapping.VPCID(*dhcpVPCID))
+	h, err := newDHCPHandler(*dhcpServerMAC, p.Name(), vpc.VPCID(*dhcpVPCID))
 	if err != nil {
 		log.Fatalf("dhcp setup: %v", err)
 	}
@@ -72,7 +73,7 @@ func main() {
 	}
 }
 
-func newDHCPHandler(serverMAC, portName string, vpcID mapping.VPCID) (*dhcp.Handler, error) {
+func newDHCPHandler(serverMAC, portName string, vpcID vpc.VPCID) (*dhcp.Handler, error) {
 	mac, err := net.ParseMAC(serverMAC)
 	if err != nil {
 		return nil, err
@@ -90,8 +91,8 @@ func newDHCPHandler(serverMAC, portName string, vpcID mapping.VPCID) (*dhcp.Hand
 
 	return &dhcp.Handler{
 		Mapping: mapping.NewMock(
-			map[string]mapping.VPCID{portName: vpcID},
-			map[mapping.VPCID]mapping.VPCConfig{vpcID: {Subnet: subnet, Pool: pool, LeaseTime: 3600}},
+			map[string]vpc.VPCID{portName: vpcID},
+			map[vpc.VPCID]mapping.VPCConfig{vpcID: {Subnet: subnet, Pool: pool, LeaseTime: 3600}},
 		),
 		ServerMAC: mac,
 	}, nil

@@ -3,6 +3,8 @@ package mapping
 import (
 	"net"
 	"sync"
+
+	"github.com/eve68k/vpc/internal/vpc"
 )
 
 // VPCConfig はモックが VPC ごとに保持する静的な設定。
@@ -14,10 +16,10 @@ type VPCConfig struct {
 
 // mockService はプールから順に割り当てるだけのインメモリ実装。
 type mockService struct {
-	portVPC map[string]VPCID
+	portVPC map[string]vpc.VPCID
 
 	mu   sync.Mutex
-	vpcs map[VPCID]*mockVPC
+	vpcs map[vpc.VPCID]*mockVPC
 }
 
 type mockVPC struct {
@@ -28,20 +30,20 @@ type mockVPC struct {
 
 // NewMock は portVPC（Port名 → VPCID）と vpcs（VPCID → 設定）から、
 // VPCごとのプールでMACごとに順番にIPを割り当てる Service を返す。
-func NewMock(portVPC map[string]VPCID, vpcs map[VPCID]VPCConfig) Service {
-	m := &mockService{portVPC: portVPC, vpcs: make(map[VPCID]*mockVPC, len(vpcs))}
+func NewMock(portVPC map[string]vpc.VPCID, vpcs map[vpc.VPCID]VPCConfig) Service {
+	m := &mockService{portVPC: portVPC, vpcs: make(map[vpc.VPCID]*mockVPC, len(vpcs))}
 	for id, cfg := range vpcs {
 		m.vpcs[id] = &mockVPC{cfg: cfg, byMAC: make(map[string]net.IP)}
 	}
 	return m
 }
 
-func (m *mockService) VPCForPort(portName string) (VPCID, bool) {
+func (m *mockService) VPCForPort(portName string) (vpc.VPCID, bool) {
 	id, ok := m.portVPC[portName]
 	return id, ok
 }
 
-func (m *mockService) Lookup(vpcID VPCID, mac net.HardwareAddr) (Lease, bool) {
+func (m *mockService) Lookup(vpcID vpc.VPCID, mac net.HardwareAddr) (Lease, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 

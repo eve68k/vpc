@@ -7,6 +7,7 @@ import (
 
 	"github.com/eve68k/vpc/internal/frame"
 	"github.com/eve68k/vpc/internal/mapping"
+	"github.com/eve68k/vpc/internal/vpc"
 	"github.com/eve68k/vpc/port"
 )
 
@@ -33,7 +34,7 @@ func buildClientFrame(t *testing.T, msg *Message) []byte {
 	return out
 }
 
-const testVPCID mapping.VPCID = 1
+const testVPCID vpc.VPCID = 1
 
 // newTestHandler は "server" という名前のPortがVPC 1（10.10.0.0/24）に所属するHandlerを返す。
 func newTestHandler() *Handler {
@@ -41,8 +42,8 @@ func newTestHandler() *Handler {
 	pool := []net.IP{net.IPv4(10, 10, 0, 2), net.IPv4(10, 10, 0, 3)}
 	return &Handler{
 		Mapping: mapping.NewMock(
-			map[string]mapping.VPCID{"server": testVPCID},
-			map[mapping.VPCID]mapping.VPCConfig{testVPCID: {Subnet: subnet, Pool: pool, LeaseTime: 3600}},
+			map[string]vpc.VPCID{"server": testVPCID},
+			map[vpc.VPCID]mapping.VPCConfig{testVPCID: {Subnet: subnet, Pool: pool, LeaseTime: 3600}},
 		),
 		ServerMAC: testServerMAC,
 	}
