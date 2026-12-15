@@ -5,8 +5,8 @@ import (
 
 	"github.com/eve68k/vpc/internal/frame"
 	"github.com/eve68k/vpc/internal/mapping"
+	"github.com/eve68k/vpc/internal/port"
 	"github.com/eve68k/vpc/internal/vpc"
-	"github.com/eve68k/vpc/port"
 )
 
 const (
