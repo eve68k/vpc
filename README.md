@@ -2,6 +2,12 @@
 
 Proxmox VE上でVPC的なものを実現しようとするやつ
 
+## demo
+
+VM が agent の DHCP 応答で IP アドレスとデフォルトルートを取得する様子
+
+![dhcp](docs/dhcp.gif)
+
 ## architecture
 
 ![architecture](docs/architecture.drawio.svg)
