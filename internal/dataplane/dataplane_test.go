@@ -6,6 +6,8 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,13 +17,14 @@ import (
 
 type received struct {
 	frame []byte
+	vpc   vpc.VPCID
 	from  Attachment
 }
 
 func recorder() (Handler, <-chan received) {
 	ch := make(chan received, 16)
-	return HandlerFunc(func(b []byte, from Attachment) error {
-		ch <- received{frame: append([]byte(nil), b...), from: from}
+	return HandlerFunc(func(f *Frame) error {
+		ch <- received{frame: append([]byte(nil), f.Data...), vpc: f.VPC, from: f.In}
 		return nil
 	}), ch
 }
@@ -45,11 +48,12 @@ func waitReceived(t *testing.T, ch <-chan received) received {
 	}
 }
 
-func TestDataplane_AttachしたVNIのPortから読んだフレームがAttach時のVNIとともにハンドラーに届く(t *testing.T) {
+func TestDataplane_AttachしたVNIのPortから読んだフレームがAttach時のVNIとVPCとともにハンドラーに届く(t *testing.T) {
 	h, got := recorder()
 	d := newDataplane(h)
 	vm, agentSide := port.NewMemPair("vm", "tap100i0")
 	vni := testVNI(1)
+	vni.VPC = 42
 
 	if err := d.Attach(vni, agentSide); err != nil {
 		t.Fatal(err)
@@ -65,14 +69,17 @@ func TestDataplane_AttachしたVNIのPortから読んだフレームがAttach時
 	if r.from.VNI.MAC.String() != vni.MAC.String() {
 		t.Errorf("VNI: got %v, want %v", r.from.VNI.MAC, vni.MAC)
 	}
+	if r.vpc != 42 {
+		t.Errorf("VPC: got %d, want 42", r.vpc)
+	}
 	if r.from.Port != agentSide {
 		t.Errorf("Port: got %v, want the attached port", r.from.Port)
 	}
 }
 
 func TestDataplane_ハンドラーはAttachmentのPortに書き込んで返信できる(t *testing.T) {
-	d := newDataplane(HandlerFunc(func(b []byte, from Attachment) error {
-		return from.Port.WriteFrame(append([]byte{0xff}, b...))
+	d := newDataplane(HandlerFunc(func(f *Frame) error {
+		return f.In.Port.WriteFrame(append([]byte{0xff}, f.Data...))
 	}))
 	vm, agentSide := port.NewMemPair("vm", "tap100i0")
 	if err := d.Attach(testVNI(1), agentSide); err != nil {
@@ -190,5 +197,67 @@ func TestDataplane_CloseするとAttach中のすべてのVNIがDetachされる(t
 	}
 	if err := d.Detach(testVNI(1).MAC); !errors.Is(err, ErrNotAttached) {
 		t.Errorf("detach after close: got %v, want ErrNotAttached", err)
+	}
+}
+
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+func TestDataplane_ハンドラーの結果はDropならDEBUGでそれ以外のエラーはWARNで記録される(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{name: "Drop", err: Drop("acl deny"), want: "level=DEBUG msg=\"drop frame\" mac=02:00:00:00:00:01 reason=\"acl deny\""},
+		{name: "その他のエラー", err: errors.New("boom"), want: "level=WARN msg=\"handle frame\" mac=02:00:00:00:00:01 err=boom"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var logs syncBuffer
+			handled := make(chan struct{})
+			log := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{
+				Level: slog.LevelDebug,
+				ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
+					if a.Key == slog.TimeKey {
+						return slog.Attr{}
+					}
+					return a
+				},
+			}))
+			d := New(HandlerFunc(func(*Frame) error {
+				defer close(handled)
+				return c.err
+			}), log)
+			vm, agentSide := port.NewMemPair("vm", "tap100i0")
+			if err := d.Attach(testVNI(1), agentSide); err != nil {
+				t.Fatal(err)
+			}
+			if err := vm.WriteFrame([]byte{1}); err != nil {
+				t.Fatal(err)
+			}
+			<-handled
+			if err := d.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			if !strings.Contains(logs.String(), c.want) {
+				t.Errorf("logs: got %q, want to contain %q", logs.String(), c.want)
+			}
+		})
 	}
 }
